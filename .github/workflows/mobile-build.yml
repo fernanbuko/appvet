@@ -33,6 +33,18 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: Comprobar la llave privada de firma
+        env:
+          LLAVE_BASE64: ${{ secrets.APPVET_LLAVE_BASE64 }}
+          LLAVE_CLAVE: ${{ secrets.APPVET_CLAVE }}
+        run: |
+          [ -n "$LLAVE_BASE64" ] && [ -n "$LLAVE_CLAVE" ] || { echo "::error::Faltan los secretos APPVET_LLAVE_BASE64 y APPVET_CLAVE (Settings > Secrets and variables > Actions)"; exit 1; }
+          # Se quitan espacios y saltos de línea que se cuelan al copiar y pegar
+          printf %s "$LLAVE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/llave.jks" || true
+          echo "bf4c93ba2ff9a0b87bc59d39ea6bd71d500f37eb34683bcce11b86306fd90066  $RUNNER_TEMP/llave.jks" | sha256sum -c --status || { echo "::error::APPVET_LLAVE_BASE64 no se copió completa"; exit 1; }
+          CLAVE=$(printf %s "$LLAVE_CLAVE" | tr -d '[:space:]')
+          keytool -list -keystore "$RUNNER_TEMP/llave.jks" -storepass "$CLAVE" -alias appvet >/dev/null || { echo "::error::APPVET_CLAVE no es la correcta"; exit 1; }
+
       - name: Install npm dependencies
         run: npm install
 
@@ -49,6 +61,25 @@ jobs:
       - name: Build debug APK
         working-directory: mobile/android
         run: ./gradlew assembleDebug
+
+      # debug.keystore es pública (está en este repositorio), así que ya no basta para
+      # firmar: desde Android 9 manda la llave privada. relevo-de-llave.bin demuestra que
+      # la nueva reemplaza a la vieja, y por eso la app se actualiza sin desinstalar.
+      # Android 8 o menor no entiende relevos y sigue usando la vieja: no borrar debug.keystore.
+      - name: Firmar con la llave privada (relevo de llave)
+        working-directory: mobile/android
+        env:
+          LLAVE_CLAVE: ${{ secrets.APPVET_CLAVE }}
+        run: |
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
+          export CLAVE=$(printf %s "$LLAVE_CLAVE" | tr -d '[:space:]')
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks app/debug.keystore --ks-key-alias androiddebugkey --ks-pass pass:android \
+            --next-signer --ks "$RUNNER_TEMP/llave.jks" --ks-key-alias appvet --ks-pass env:CLAVE \
+            --lineage app/relevo-de-llave.bin --rotation-min-sdk-version 28 "$APK"
+          "$BUILD_TOOLS/apksigner" verify --print-certs --min-sdk-version 28 "$APK" | grep -qi eda81f7f605c2f511d2d65aeb099f2e7093cc84a \
+            || { echo "::error::El APK no quedó firmado con la llave nueva"; exit 1; }
 
       - name: Verificar huella SHA-1 con la que quedó firmado el APK
         working-directory: mobile/android
